@@ -73,6 +73,7 @@ button:disabled{opacity:.55;cursor:wait}
     <button id="bZip">Download everyone (ZIP)</button>
   </div>
   <p class="note" id="srcNote"></p>
+  <p class="note" id="holNote" style="display:none"></p>
   <div class="sum" id="sum"></div>
   <div class="scroll"><div id="sheet"></div></div>
 </main>
@@ -105,6 +106,21 @@ const PUBLIC_HOLIDAYS = {
 "2026-05-01":"National Labour Day","2026-05-04":"Coronation Day","2026-06-03":"H.M. Queen’s Birthday","2026-07-28":"H.M. King’s Birthday","2026-07-29":"Asarnha Bucha Day",
 "2026-08-12":"Mother’s Day","2026-10-13":"H.M. King Bhumibol Memorial Day","2026-10-23":"King Chulalongkorn Day","2026-10-26":"SYN Holiday",
 "2026-12-05":"Father’s Day","2026-12-10":"Constitution Day","2026-12-31":"New Year’s Eve"};
+
+/* Years after 2026: read the same live holiday list the main site shows (action=holidays). */
+const HOLIDAY_YEARS = {2026:Promise.resolve(true)};
+let holidayWarn = "";
+function loadHolidayYear(y){
+  if(y<2026) return Promise.resolve(true);
+  if(!HOLIDAY_YEARS[y]) HOLIDAY_YEARS[y]=(async()=>{
+    const r=await fetch(SCHEDULE_API_URL+"?action=holidays&year="+y), list=await r.json();
+    if(list.error) throw new Error(list.error);
+    if(!list.length) return false;
+    list.forEach(h=>{PUBLIC_HOLIDAYS[h.date]=h.name;});
+    return true;
+  })().catch(e=>{ delete HOLIDAY_YEARS[y]; throw new Error("public holidays "+y+": "+e.message); });
+  return HOLIDAY_YEARS[y];
+}
 
 /* ---------- Helpers ---------- */
 const $ = id => document.getElementById(id);
@@ -141,13 +157,11 @@ function sampleCheckins(emp, from, to){
   }
   return out;
 }
-/* Work hours of the day (from the schedule sheet): Sat & Sun 09:00, other days 10:00; Shift A 09:00 / Shift B 10:00 when the schedule says so.
+/* Work hours of the day (from the schedule sheet): Sat & Sun 09:00, other days 10:00. This branch has no Shift A / Shift B, so those two form columns stay empty.
    A check-in at or before start + 10 minutes counts as the start time. Check-out is used exactly as recorded. */
 /* Staff with fixed 09:00 start days (nickname in lowercase -> days of the month) */
 const SPECIAL_START = { gate: [10, 25] };
-function startOf(date, shift, emp){
-  if(shift==="A") return 540;
-  if(shift==="B") return 600;
+function startOf(date, emp){
   const days = emp && SPECIAL_START[String(emp.nick).toLowerCase()];
   if(days && days.indexOf(date.getDate()) >= 0) return 540; // 09:00 on these days, even on weekdays
   return (date.getDay()===0||date.getDay()===6) ? 540 : 600;
@@ -182,14 +196,13 @@ function deriveSchedule(raw){
     if(lv) out[k]=Object.assign(out[k]||{}, {leave:lv});
     if(r.code==="OC") out[k]=Object.assign(out[k]||{}, {off:true, oc:true}); // yellow = office close
     if(r.code) (out[k]=out[k]||{}).code=r.code;
-    if(r.shift) (out[k]=out[k]||{}).shift=r.shift;
   });
   return out;
 }
 async function loadSchedule(emp, from, to){
   let raw;
   if(SCHEDULE_API_URL){ // needs the whole year so substitute days can be matched to the holiday they replace
-    const r = await fetch(SCHEDULE_API_URL+"?action=schedule&nick="+encodeURIComponent(emp.nick)+"&from="+iso(new Date(to.getFullYear(),0,1))+"&to="+iso(to));
+    const r = await fetch(SCHEDULE_API_URL+"?action=schedule&nick="+encodeURIComponent(emp.nick)+"&from="+iso(new Date(Math.max(2026,from.getFullYear()),0,1))+"&to="+iso(to));
     raw = await r.json(); if(raw.error) throw new Error(raw.error); // expected: { "YYYY-MM-DD": {code:"H"|"PH"|"PL"|"AL"|"SL"|"CLOSE", ot:true|false, shift:"A"|"B" (optional)} }
   } else raw = sampleSchedule(emp, from, to);
   return deriveSchedule(raw);
@@ -203,11 +216,13 @@ async function loadCheckins(emp, from, to){
   return sampleCheckins(emp, from, to);
 }
 async function buildRows(emp, key){
-  const {from,to} = periodOf(key), ci = await loadCheckins(emp, from, to), sc = await loadSchedule(emp, from, to), rows=[];
+  const {from,to} = periodOf(key);
+  for(const y of new Set([from.getFullYear(),to.getFullYear()])) if(!(await loadHolidayYear(y))) holidayWarn="⚠ No "+y+" public holidays are listed yet, so holidays in "+y+" are not marked. Reload this page after the list is added.";
+  const ci = await loadCheckins(emp, from, to), sc = await loadSchedule(emp, from, to), rows=[];
   for(let d=new Date(from); d<=to; d.setDate(d.getDate()+1)){
     const k=iso(d), c=ci[k], s=sc[k]||{}, hol=PUBLIC_HOLIDAYS[k]||"";
     // Public holiday: Public Holiday box + holiday name. Substitute day: Personal Holiday box (+ Workday if checked in) + “Sub. <holiday>”.
-    rows.push({date:new Date(d), pub:!!hol, per:!!s.sub||!!s.oc||(!!s.off&&!hol), work:!!c, sa:s.shift==="A", sb:s.shift==="B", in:c?roundIn(c.in,startOf(d,s.shift,emp)):"", out:c?c.out:"", remark:s.sub?"Sub. "+s.sub:[hol,s.leave].filter(Boolean).join(" / "), code:s.code||""});
+    rows.push({date:new Date(d), pub:!!hol, per:!!s.sub||!!s.oc||(!!s.off&&!hol), work:!!c, sa:false, sb:false, in:c?roundIn(c.in,startOf(d,emp)):"", out:c?c.out:"", remark:s.sub?"Sub. "+s.sub:[hol,s.leave].filter(Boolean).join(" / "), code:s.code||""});
   }
   return rows;
 }
@@ -254,20 +269,18 @@ function formHTML(emp, key, rows, editable){
 /* ---------- Screen ---------- */
 async function show(){
   const key=$("period").value, emp=EMPLOYEES.find(e=>e.id===$("emp").value), sk=emp.id+"|"+key;
-  if(!state[sk]){ try{ state[sk]=await buildRows(emp,key); }catch(err){ $("sheet").innerHTML='<p class="note">Couldn’t load data: '+err.message+'</p>'; $("sum").innerHTML=""; return; } }
+  const current=()=>$("period").value===key && $("emp").value===emp.id; // the user may pick someone else while this loads
+  if(!state[sk]){ $("sheet").innerHTML='<p class="note">Loading…</p>'; $("sum").innerHTML=""; try{ const loaded=await buildRows(emp,key); if(!state[sk]) state[sk]=loaded; }catch(err){ if(!current()) return; $("sheet").innerHTML='<p class="note">Couldn’t load data: '+err.message+'</p>'; $("sum").innerHTML=""; return; } }
+  if(!current()) return;
   const rows=state[sk];
+  $("holNote").textContent=key>="2027" ? holidayWarn : ""; $("holNote").style.display=$("holNote").textContent ? "" : "none";
   $("sheet").innerHTML=formHTML(emp,key,rows,true);
-  summary(rows);
-  $("sheet").querySelectorAll("[data-f]").forEach(el=>el.addEventListener("change",()=>{
-    const r=rows[+el.dataset.i], f=el.dataset.f;
-    r[f]= el.type==="checkbox" ? el.checked : el.value;
-    if(f==="in"||f==="out") r.work = !!(r.in && r.out) || r.work;
-    $("sheet").innerHTML=formHTML(emp,key,rows,true); summary(rows); rebind(emp,key,rows);
-  }));
+  summary(rows); rebind(emp,key,rows);
 }
 function rebind(emp,key,rows){ // keep editing live after a re-render
   $("sheet").querySelectorAll("[data-f]").forEach(el=>el.addEventListener("change",()=>{
     const r=rows[+el.dataset.i], f=el.dataset.f; r[f]= el.type==="checkbox" ? el.checked : el.value;
+    if(f==="in"||f==="out") r.work = !!(r.in && r.out) || r.work;
     $("sheet").innerHTML=formHTML(emp,key,rows,true); summary(rows); rebind(emp,key,rows);
   }));
 }
@@ -281,10 +294,11 @@ async function xlsxBlob(emp,key,rows){
   const p=periodOf(key), wb=new ExcelJS.Workbook(), ws=wb.addWorksheet("R "+p.label);
   const font={name:"Kodchasan",size:10}, thin={style:"thin",color:{argb:"FF999999"}}, bd={top:thin,left:thin,bottom:thin,right:thin};
   [6.4,12.6,7,7,8,11,11,8,8,8,8,7,8,8,34].forEach((w,i)=>ws.getColumn(i+1).width=w);
+  const xd=d=>new Date(Date.UTC(d.getFullYear(),d.getMonth(),d.getDate())); // ExcelJS writes dates in UTC; without this Thai dates come out one day early
   const put=(a,v,o)=>{const c=ws.getCell(a);c.value=v;c.font=Object.assign({},font,o&&o.font);c.alignment={horizontal:(o&&o.h)||"center",vertical:"middle",wrapText:true};c.border=bd;if(o&&o.fill)c.fill={type:"pattern",pattern:"solid",fgColor:{argb:o.fill}};if(o&&o.nf)c.numFmt=o.nf;return c;};
   const lab={fill:"FFEFEFEF",font:{bold:true},h:"left"}, val={font:{bold:true},h:"left"};
   ws.mergeCells("A1:N1"); put("A1","OT Calculation Form",{fill:"FFC9DAF8",font:{bold:true,size:18}}); put("O1","FM-HRM-005",{fill:"FFC9DAF8",font:{bold:true}}); ws.getRow(1).height=32;
-  ws.mergeCells("A2:B2");put("A2","From :",lab);ws.mergeCells("C2:G2");put("C2",p.from,Object.assign({nf:"d/m/yyyy"},val));ws.mergeCells("H2:I2");put("H2","To :",lab);ws.mergeCells("J2:O2");put("J2",p.to,Object.assign({nf:"d/m/yyyy"},val));
+  ws.mergeCells("A2:B2");put("A2","From :",lab);ws.mergeCells("C2:G2");put("C2",xd(p.from),Object.assign({nf:"d/m/yyyy"},val));ws.mergeCells("H2:I2");put("H2","To :",lab);ws.mergeCells("J2:O2");put("J2",xd(p.to),Object.assign({nf:"d/m/yyyy"},val));
   ws.mergeCells("A3:B3");put("A3","Employee Name :",lab);ws.mergeCells("C3:G3");put("C3",emp.name,val);ws.mergeCells("H3:I3");put("H3","Employee ID :",lab);ws.mergeCells("J3:O3");put("J3",emp.empId,val);
   ws.mergeCells("A4:B4");put("A4","Position :",lab);ws.mergeCells("C4:G4");put("C4",emp.pos,val);ws.mergeCells("H4:I4");put("H4","Department :",lab);ws.mergeCells("J4:O4");put("J4",emp.dept,val);
   ["List","Date","Public\nHoliday","Personal\nHoliday","Workday","Shift A\n10:00-19:00","Shift B\n11:00-20:00","Check In","Check Out","Total\nHour","OT\nHour","OT\nY/N","Normal\nRate","OT\nRate","Remark"].forEach((h,i)=>put(String.fromCharCode(65+i)+"6",h,{fill:i===2?"FFF4CCCC":"FFEFEFEF",font:{bold:true,size:9}}));
@@ -292,10 +306,10 @@ async function xlsxBlob(emp,key,rows){
   const last=6+rows.length;
   rows.forEach((r,i)=>{
     const n=7+i, c=calc(r), t=s=>{const m=mins(s);return m===null?null:m/1440;};
-    put("A"+n,i+1);put("B"+n,r.date,{nf:"d/m/yyyy"});
+    put("A"+n,i+1);put("B"+n,xd(r.date),{nf:"d/m/yyyy"});
     put("C"+n,r.pub);put("D"+n,r.per);put("E"+n,r.work);put("F"+n,r.sa);put("G"+n,r.sb);
     put("H"+n,t(r.in),{nf:"hh:mm"});put("I"+n,t(r.out),{nf:"hh:mm"});
-    put("J"+n,{formula:`IF($H${n}>0,(I${n}-H${n})*24,"")`,result:c.J===null?"":c.J},{nf:"#,##0.00",fill:"FFD9D9D9"});
+    put("J"+n,{formula:`IF(AND($H${n}>0,I${n}<>""),ROUND((I${n}-H${n})*1440,0)/60,"")`,result:c.J===null?"":c.J},{nf:"#,##0.00",fill:"FFD9D9D9"});
     put("K"+n,{formula:`IF(N(J${n})>1,MAX(0,J${n}-${NORMAL_HOURS}),0)`,result:c.K},{nf:"#,##0.00",fill:"FFD9D9D9"});
     put("L"+n,{formula:`IF(OR($C${n}=TRUE,$D${n}=TRUE,$K${n}>0),"OT","NO")`,result:c.L});
     put("M"+n,{formula:`IF(OR($C${n}=TRUE,$D${n}=TRUE),2,IF($E${n}=TRUE,1,0))`,result:c.M});
@@ -304,7 +318,7 @@ async function xlsxBlob(emp,key,rows){
   });
   const tr=last+1; ws.getCell("A"+tr).border={}; put("J"+tr,"Total OT :",lab);
   put("K"+tr,{formula:`SUM(K7:K${last})`,result:total(rows)},{nf:"#,##0.00",fill:"FFD9D9D9",font:{bold:true}}); ws.mergeCells("L"+tr+":M"+tr); put("L"+tr,"Hr.",lab);
-  const s=tr+2, d=p.to, sg=[["Report by :",emp.name,"Recheck by :",""],["Date :",d,"Date :",d],["Approved by :","","Record by :",""],["Date :",d,"Date :",d]];
+  const s=tr+2, d=xd(p.to), sg=[["Report by :",emp.name,"Recheck by :",""],["Date :",d,"Date :",d],["Approved by :","","Record by :",""],["Date :",d,"Date :",d]];
   sg.forEach((x,i)=>{const n=s+i;ws.mergeCells(`A${n}:B${n}`);ws.mergeCells(`C${n}:F${n}`);ws.mergeCells(`G${n}:I${n}`);ws.mergeCells(`J${n}:M${n}`);
     put("A"+n,x[0],lab);put("C"+n,x[1],Object.assign({nf:"d/m/yyyy"},val));put("G"+n,x[2],lab);put("J"+n,x[3],Object.assign({nf:"d/m/yyyy"},val));});
   ws.pageSetup={orientation:"portrait",fitToPage:true,fitToWidth:1,fitToHeight:1,paperSize:9};
@@ -337,7 +351,7 @@ async function guard(btn,label,fn){
   try{await fn();}catch(e){alert("Couldn’t create the file: "+e.message);}
   busy=false; btn.textContent=old; document.querySelectorAll("button").forEach(b=>b.disabled=false);
 }
-async function rowsFor(emp,key){const sk=emp.id+"|"+key; if(!state[sk])state[sk]=await buildRows(emp,key); return state[sk];}
+async function rowsFor(emp,key){const sk=emp.id+"|"+key; if(!state[sk]){const loaded=await buildRows(emp,key); if(!state[sk])state[sk]=loaded;} return state[sk];}
 
 /* ---------- Init ---------- */
 async function init(){
@@ -350,13 +364,16 @@ async function init(){
   }
   const now=new Date(); let y=now.getFullYear(), m=now.getMonth()+(now.getDate()>=25?1:0); if(m>11){m=0;y++;}
   const cur=y+"-"+pad(m+1), opts=[];
-  for(let i=0;i<12;i++){const d=new Date(2026,i,1);opts.push(`<option value="2026-${pad(i+1)}" ${("2026-"+pad(i+1))===cur?"selected":""}>${MONTHS[i]} 2026 (${fmt(periodOf("2026-"+pad(i+1)).from).slice(0,-5)} – ${fmt(periodOf("2026-"+pad(i+1)).to).slice(0,-5)})</option>`);}
+  for(let yy=2026;yy<=Math.max(2026,y);yy++) for(let i=0;i<12;i++){const k=yy+"-"+pad(i+1),q=periodOf(k);opts.push(`<option value="${k}" ${k===cur?"selected":""}>${MONTHS[i]} ${yy} (${fmt(q.from).slice(0,-5)} – ${fmt(q.to).slice(0,-5)})</option>`);}
   $("period").innerHTML=opts.join(""); if(!$("period").value) $("period").selectedIndex=10;
   $("emp").innerHTML=EMPLOYEES.map(e=>`<option value="${e.id}">${e.nick} – ${e.pos}</option>`).join("");
   $("srcNote").textContent = CHECKIN_RANGE_API_URL ? "Check-in times are loaded from the staff check-in app. Tick boxes or edit times below if anything needs correcting." : "Sample data: check-in times, days off and substitute days are made up so you can test the rules. Public holidays come from the signed 2026 list. A check-in at or before 10 minutes after the day’s start (Sat & Sun 09:00, other days 10:00) counts as the start time; check-out is used as recorded.";
-  const mine=EMPLOYEES.find(e=>e.nick.toLowerCase()===WANT); if(mine) $("emp").value=mine.id;
+  // Exact nickname first, then one clear partial match (same idea as the main site)
+  const near=WANT ? EMPLOYEES.filter(e=>{const n=String(e.nick).toLowerCase();return n&&(n.includes(WANT)||WANT.includes(n));}) : [];
+  const mine=EMPLOYEES.find(e=>String(e.nick).toLowerCase()===WANT) || (near.length===1 ? near[0] : null); if(mine) $("emp").value=mine.id;
+  if(WANT && !mine) $("srcNote").textContent+=" Your nickname wasn’t found in the staff list, so please choose your name above.";
   if(!CAN_EDIT){ $("bZip").style.display="none"; $("srcNote").textContent+=" View only: only the branch manager can change this form."; }
-  if(EMBED){ document.querySelector("header").style.display="none"; document.querySelector("main").style.padding="0"; if(window.parent!==window) new ResizeObserver(()=>parent.postMessage({otHeight:document.documentElement.scrollHeight},"*")).observe(document.body); }
+  if(EMBED){ document.documentElement.dataset.theme="light"; document.querySelector("header").style.display="none"; document.querySelector("main").style.padding="0"; if(window.parent!==window) new ResizeObserver(()=>parent.postMessage({otHeight:Math.ceil(document.body.getBoundingClientRect().height)},"*")).observe(document.body); }
   $("period").onchange=$("emp").onchange=show;
   $("bXlsx").onclick=e=>guard(e.target,"Creating Excel…",async()=>{const emp=EMPLOYEES.find(x=>x.id===$("emp").value),key=$("period").value;save(await xlsxBlob(emp,key,await rowsFor(emp,key)),fname(emp,key,"xlsx"));});
   $("bPdf").onclick=e=>guard(e.target,"Creating PDF…",async()=>{const emp=EMPLOYEES.find(x=>x.id===$("emp").value),key=$("period").value;save(await pdfBlob(emp,key,await rowsFor(emp,key)),fname(emp,key,"pdf"));});
