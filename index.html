@@ -103,7 +103,7 @@ const OFF_DAY = {ar:1, kratae:2, mike:3}; // sample weekly day off (0 = Sun … 
 const PUBLIC_HOLIDAYS = {
 "2026-01-01":"New Year’s Day","2026-01-02":"Additional Special Holiday","2026-03-03":"Makha Bucha Day","2026-04-06":"Chakri Memorial Day",
 "2026-04-13":"Songkran Festival","2026-04-14":"Songkran Festival","2026-04-15":"Songkran Festival","2026-04-16":"SYN Holiday","2026-04-17":"SYN Holiday",
-"2026-05-01":"National Labour Day","2026-05-04":"Coronation Day","2026-06-03":"H.M. Queen’s Birthday","2026-07-28":"H.M. King’s Birthday","2026-07-29":"Asarnha Bucha Day",
+"2026-05-01":"National Labour Day","2026-05-04":"Coronation Day","2026-05-31":"Visakha Bucha Day","2026-06-03":"H.M. Queen’s Birthday","2026-07-28":"H.M. King’s Birthday","2026-07-29":"Asarnha Bucha Day",
 "2026-08-12":"Mother’s Day","2026-10-13":"H.M. King Bhumibol Memorial Day","2026-10-23":"King Chulalongkorn Day","2026-10-26":"SYN Holiday",
 "2026-12-05":"Father’s Day","2026-12-10":"Constitution Day","2026-12-31":"New Year’s Eve"};
 
@@ -166,6 +166,16 @@ function startOf(date, emp){
   if(days && days.indexOf(date.getDate()) >= 0) return 540; // 09:00 on these days, even on weekdays
   return (date.getDay()===0||date.getDay()===6) ? 540 : 600;
 }
+/* Forgot to check out: after midnight, a day with a check-in but no check-out gets the normal finishing time
+   (start + 9 hours: 19:00, or 18:00 on 09:00 days), so the day has no OT. An approved correction replaces it.
+   Days before AUTO_OUT_FROM stay as they were. */
+const AUTO_OUT_FROM = "2026-12-25";
+function autoOut(d, c, emp){
+  const k = iso(d);
+  if(!c || !c.in || c.out || c.waiting || c.rejected || k < AUTO_OUT_FROM || k >= iso(new Date())) return "";
+  const end = startOf(d, emp) + NORMAL_HOURS*60;
+  return mins(c.in) < end ? pad(Math.floor(end/60))+":"+pad(end%60) : "";
+}
 function roundIn(t, start){ const m=mins(t); if(m===null) return t; return m<=start+10 ? pad(start/60)+":"+pad(start%60) : t; }
 /* Sample schedule: a weekly day off, and a substitute day when that day off lands on a public holiday. */
 function sampleSchedule(emp, from, to){
@@ -215,14 +225,21 @@ async function loadCheckins(emp, from, to){
   }
   return sampleCheckins(emp, from, to);
 }
+/* Scans outside a branch count only after the manager approves them (check-in app > Manager: requests). */
+const AUTO_TEXT="No check-out: normal finish time used";
+function heldText(c){
+  const say=(list,text)=>list&&list.length ? text+" ("+list.map(x=>(x.type==="checkout"?"out ":"in ")+x.time).join(", ")+")" : "";
+  return c ? [say(c.waiting,"Waiting for approval"), say(c.rejected,"Not approved")].filter(Boolean).join(", ") : "";
+}
 async function buildRows(emp, key){
   const {from,to} = periodOf(key);
   for(const y of new Set([from.getFullYear(),to.getFullYear()])) if(!(await loadHolidayYear(y))) holidayWarn="⚠ No "+y+" public holidays are listed yet, so holidays in "+y+" are not marked. Reload this page after the list is added.";
   const ci = await loadCheckins(emp, from, to), sc = await loadSchedule(emp, from, to), rows=[];
   for(let d=new Date(from); d<=to; d.setDate(d.getDate()+1)){
     const k=iso(d), c=ci[k], s=sc[k]||{}, hol=PUBLIC_HOLIDAYS[k]||"";
+    const auto=autoOut(d,c,emp);
     // Public holiday: Public Holiday box + holiday name. Substitute day: Personal Holiday box (+ Workday if checked in) + “Sub. <holiday>”.
-    rows.push({date:new Date(d), pub:!!hol, per:!!s.sub||!!s.oc||(!!s.off&&!hol), work:!!c, sa:false, sb:false, in:c?roundIn(c.in,startOf(d,emp)):"", out:c?c.out:"", remark:s.sub?"Sub. "+s.sub:[hol,s.leave].filter(Boolean).join(" / "), code:s.code||""});
+    rows.push({date:new Date(d), pub:!!hol, per:!!s.sub||!!s.oc||(!!s.off&&!hol), work:!!c, sa:false, sb:false, in:c?roundIn(c.in,startOf(d,emp)):"", out:c?(c.out||auto):"", auto:!!auto, remark:[s.sub?"Sub. "+s.sub:[hol,s.leave].filter(Boolean).join(" / "), heldText(c), auto?AUTO_TEXT:""].filter(Boolean).join(" · "), waiting:!!(c&&c.waiting), code:s.code||""});
   }
   return rows;
 }
@@ -280,13 +297,14 @@ async function show(){
 function rebind(emp,key,rows){ // keep editing live after a re-render
   $("sheet").querySelectorAll("[data-f]").forEach(el=>el.addEventListener("change",()=>{
     const r=rows[+el.dataset.i], f=el.dataset.f; r[f]= el.type==="checkbox" ? el.checked : el.value;
+    if(f==="out" && r.auto){ r.auto=false; r.remark=r.remark.split(" · ").filter(x=>x!==AUTO_TEXT).join(" · "); }
     if(f==="in"||f==="out") r.work = !!(r.in && r.out) || r.work;
     $("sheet").innerHTML=formHTML(emp,key,rows,true); summary(rows); rebind(emp,key,rows);
   }));
 }
 function summary(rows){
   const days=rows.filter(r=>r.work).length, ot=rows.filter(r=>calc(r).K>0).length;
-  $("sum").innerHTML=`<div><b>${f2(total(rows))} h</b><span>Total OT this period</span></div><div><b>${days}</b><span>Days worked</span></div><div><b>${ot}</b><span>Days with OT</span></div><div><b>${rows.filter(r=>r.pub||r.per).length}</b><span>Holiday days</span></div>`;
+  $("sum").innerHTML=`<div><b>${f2(total(rows))} h</b><span>Total OT this period</span></div><div><b>${days}</b><span>Days worked</span></div><div><b>${ot}</b><span>Days with OT</span></div><div><b>${rows.filter(r=>r.pub||r.per).length}</b><span>Holiday days</span></div>${rows.some(r=>r.waiting)?`<div style="border-color:var(--rust)"><b>${rows.filter(r=>r.waiting).length}</b><span>Days waiting for approval – not counted yet</span></div>`:""}${rows.some(r=>r.auto)?`<div style="border-color:var(--rust)"><b>${rows.filter(r=>r.auto).length}</b><span>Days with no check-out – normal finish time used</span></div>`:""}`;
 }
 
 /* ---------- Excel (same layout and formulas as the template) ---------- */
